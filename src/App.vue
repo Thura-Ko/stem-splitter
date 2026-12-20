@@ -1,7 +1,7 @@
 <script setup>
 import { ref, reactive, computed, onMounted, onBeforeUnmount } from 'vue'
 import Waveform from './components/Waveform.vue'
-import { checkBackend, separateWithBackend, extractAudioFromVideo } from './audio/backend.js'
+import { checkBackend, separateWithBackend, extractAudioFromVideo, encodeWithBackend } from './audio/backend.js'
 import { splitStems, encodeWav, mixStems, peakEnvelope } from './audio/engine.js'
 import { StemPlayer } from './audio/player.js'
 
@@ -52,9 +52,19 @@ async function pickOutputFolder() {
   }
 }
 
-const format = ref('float32') // 'float32' | 'pcm16'
-const FORMAT_EXT = { float32: 'wav', pcm16: 'wav' }
-const FORMAT_NAME = { float32: 'WAV (32-bit float)', pcm16: 'WAV (16-bit)' }
+const format = ref('float32') // 'float32' | 'pcm16' | 'mp3' | 'flac' | 'ogg' | 'm4a'
+// WAV formats are encoded in the browser; the rest are transcoded by the
+// backend with ffmpeg (falls back to 16-bit WAV when the backend is offline).
+const WAV_FORMATS = ['float32', 'pcm16']
+const FORMAT_EXT = { float32: 'wav', pcm16: 'wav', mp3: 'mp3', flac: 'flac', ogg: 'ogg', m4a: 'm4a' }
+const FORMAT_NAME = {
+  float32: 'WAV (32-bit float)',
+  pcm16: 'WAV (16-bit)',
+  mp3: 'MP3 (320 kbps)',
+  flac: 'FLAC (lossless)',
+  ogg: 'OGG (Opus 256 kbps)',
+  m4a: 'M4A (AAC 320 kbps)',
+}
 
 // ---------- video / youtube ----------
 const videoFile = ref(null)
@@ -106,6 +116,7 @@ const resultStems = computed(() => (stems.value ? STEM_DEFS.filter((s) => stems.
 
 // ---------- mixer ----------
 const gains = reactive(Object.fromEntries(STEM_DEFS.map((s) => [s.key, 1])))
+const inMix = reactive(Object.fromEntries(STEM_DEFS.map((s) => [s.key, true])))
 function onGainInput(key, value) {
   const v = Number(value)
   gains[key] = v
@@ -241,8 +252,19 @@ function stemFilename(label) {
   return `${base} - ${label}.${FORMAT_EXT[format.value]}`
 }
 
-function stemBlob(stemChannels) {
-  return encodeWav(stemChannels.sampleRate ?? 44100, stemChannels.left, stemChannels.right, format.value)
+async function stemBlob(stemChannels) {
+  const sr = stemChannels.sampleRate ?? 44100
+  const subtype = format.value === 'float32' ? 'float32' : 'pcm16'
+  const wav = encodeWav(sr, stemChannels.left, stemChannels.right, subtype)
+  if (WAV_FORMATS.includes(format.value)) return wav
+  try {
+    // Non-WAV: always hand ffmpeg a 16-bit WAV as the input.
+    const pcm = subtype === 'pcm16' ? wav : encodeWav(sr, stemChannels.left, stemChannels.right, 'pcm16')
+    return await encodeWithBackend(pcm, format.value)
+  } catch (err) {
+    status.value = `⚠️ ${FORMAT_NAME[format.value]} needs the AI backend (${err.message}) — saved as 16-bit WAV instead`
+    return encodeWav(sr, stemChannels.left, stemChannels.right, 'pcm16')
+  }
 }
 
 async function saveBlob(blob, filename) {
@@ -272,21 +294,31 @@ async function saveBlob(blob, filename) {
 async function saveStem(def) {
   const s = stems.value?.[def.key]
   if (!s) return
-  await saveBlob(stemBlob(s), stemFilename(def.label))
+  await saveBlob(await stemBlob(s), stemFilename(def.label))
 }
 
 async function exportMix() {
   if (!stems.value) return
   clearError()
-  const active = Object.entries(stems.value).filter(([key]) => gains[key] > 0.01)
+  const active = Object.entries(stems.value).filter(([key]) => inMix[key] && gains[key] > 0.01)
   if (active.length === 0) {
-    error.value = 'No stems are audible — raise some mixer faders first.'
+    error.value = 'No stems selected for the mix — tick at least one track and keep its fader above 0.'
     return
   }
   status.value = 'Exporting mix…'
-  const mixed = mixStems(active.map(([key, s]) => ({ ...s, sampleRate: s.sampleRate ?? 44100 })))
+  // Apply each stem's fader level before summing so the export matches what
+  // the live mixer sounds like (mixStems itself ignores gains).
+  const scaled = active.map(([key, s]) => {
+    const g = gains[key]
+    return {
+      left: s.left.map((v) => v * g),
+      right: s.right.map((v) => v * g),
+      sampleRate: s.sampleRate ?? 44100,
+    }
+  })
+  const mixed = mixStems(scaled)
   if (!mixed) return
-  await saveBlob(stemBlob(mixed), `${audioName.value.replace(/\.[^.]+$/, '') || 'track'} - Mix.${FORMAT_EXT[format.value]}`)
+  await saveBlob(await stemBlob(mixed), `${audioName.value.replace(/\.[^.]+$/, '') || 'track'} - Mix.${FORMAT_EXT[format.value]}`)
 }
 
 function openFolder() {
@@ -346,8 +378,7 @@ onBeforeUnmount(() => {
       <div class="field-row">
         <span class="field-label">Format</span>
         <select class="field-input" v-model="format">
-          <option value="float32">WAV (32-bit float)</option>
-          <option value="pcm16">WAV (16-bit)</option>
+          <option v-for="(name, key) in FORMAT_NAME" :key="key" :value="key">{{ name }}</option>
         </select>
       </div>
       <p v-if="!folderSupported" class="tip">
@@ -415,14 +446,18 @@ onBeforeUnmount(() => {
     <div class="section" v-if="stems">
       <div class="section-label">
         Stem mixer
+        <span class="hint">tick the tracks you want, set levels, then mix into one file</span>
         <div class="grow" />
-        <button class="btn btn-primary btn-small" @click="exportMix">🎚 Export Mix</button>
+        <button class="btn btn-primary btn-small" @click="exportMix">🎚 Mix &amp; Export</button>
       </div>
       <div v-for="def in STEM_DEFS.filter((d) => stems[d.key])" :key="def.key" class="fader-row">
-        <span class="fader-name" :style="{ color: def.color }">
-          <span class="dot" :style="{ background: def.color }" />
-          {{ def.label }}
-        </span>
+        <label class="mix-toggle">
+          <input type="checkbox" v-model="inMix[def.key]" />
+          <span class="fader-name" :style="{ color: def.color }">
+            <span class="dot" :style="{ background: def.color }" />
+            {{ def.label }}
+          </span>
+        </label>
         <input
           type="range"
           min="0"

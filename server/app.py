@@ -7,6 +7,7 @@ Endpoints:
     GET  /api/health          -> {"status": "ok", "model_loaded": bool}
     POST /api/separate        -> multipart file upload; JSON with 6 stems as WAV base64
     POST /api/extract-audio   -> multipart video upload; extracts audio track via ffmpeg
+    POST /api/encode          -> WAV upload + format; transcodes via ffmpeg, returns encoded base64
 """
 
 from __future__ import annotations
@@ -176,6 +177,62 @@ async def extract_audio(file: UploadFile = File(...)):
         "sampleRate": 44100,
         "audio": base64.b64encode(wav_bytes).decode("ascii"),
         "filename": os.path.splitext(file.filename or "audio")[0] + ".wav",
+    }
+
+
+# ffmpeg encode presets for the UI's non-WAV output formats.
+# WAV formats are encoded client-side; these need ffmpeg.
+ENCODE_PRESETS = {
+    "mp3": (".mp3", "audio/mpeg", ["-c:a", "libmp3lame", "-b:a", "320k"]),
+    "flac": (".flac", "audio/flac", ["-c:a", "flac"]),
+    "ogg": (".ogg", "audio/ogg", ["-c:a", "libopus", "-b:a", "256k"]),
+    "m4a": (".m4a", "audio/mp4", ["-c:a", "aac", "-b:a", "320k"]),
+}
+
+
+@app.post("/api/encode")
+async def encode(file: UploadFile = File(...), format: str = "mp3"):
+    preset = ENCODE_PRESETS.get(format.lower())
+    if preset is None:
+        raise HTTPException(status_code=400, detail=f"Unsupported format: {format}")
+    ext, mime, codec_args = preset
+
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise HTTPException(status_code=503, detail="ffmpeg is not available on the server.")
+
+    data = await file.read()
+    if len(data) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="File exceeds 500 MB limit.")
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        in_path = os.path.join(tmpdir, f"input.wav")
+        with open(in_path, "wb") as f:
+            f.write(data)
+        out_path = os.path.join(tmpdir, f"output{ext}")
+
+        proc = subprocess.run(
+            [ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+             "-i", in_path, *codec_args, out_path],
+            capture_output=True,
+            text=True,
+            timeout=1800,
+        )
+        if proc.returncode != 0 or not os.path.exists(out_path):
+            tail = (proc.stderr or "").strip().splitlines()[-3:]
+            raise HTTPException(
+                status_code=422,
+                detail=f"Could not encode to {format.upper()}: " + " | ".join(tail),
+            )
+
+        with open(out_path, "rb") as f:
+            encoded = f.read()
+
+    return {
+        "format": format.lower(),
+        "ext": ext.lstrip("."),
+        "mime": mime,
+        "data": base64.b64encode(encoded).decode("ascii"),
     }
 
 

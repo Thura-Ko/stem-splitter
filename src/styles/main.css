@@ -347,3 +347,18 @@ select.field-input { flex: 0 0 auto; min-width: 0; cursor: pointer; }
   border-radius: 6px;
   transition: width 0.2s ease;
 }
+
+/* mixer track-selection toggle */
+.mix-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  user-select: none;
+}
+.mix-toggle input[type='checkbox'] {
+  width: 15px;
+  height: 15px;
+  accent-color: var(--accent, #6c5ce7);
+  cursor: pointer;
+}

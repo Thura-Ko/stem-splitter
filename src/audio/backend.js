@@ -91,3 +91,33 @@ async function errorDetail(res) {
   } catch { /* keep default */ }
   return detail
 }
+
+/**
+ * Transcode a WAV blob to mp3/flac/ogg/m4a using the backend's ffmpeg.
+ * Returns a Blob with the correct MIME type.
+ */
+export async function encodeWithBackend(wavBlob, format) {
+  const form = new FormData()
+  form.append('file', wavBlob, 'audio.wav')
+  form.append('format', format)
+
+  let res
+  try {
+    res = await fetch(`${BASE}/api/encode?format=${encodeURIComponent(format)}`, {
+      method: 'POST',
+      body: form,
+    })
+  } catch {
+    throw new Error('Backend offline — cannot convert to this format.')
+  }
+
+  if (!res.ok) {
+    throw new Error(await errorDetail(res))
+  }
+
+  const data = await res.json()
+  const bin = atob(data.data)
+  const bytes = new Uint8Array(bin.length)
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
+  return new Blob([bytes], { type: data.mime || 'application/octet-stream' })
+}
