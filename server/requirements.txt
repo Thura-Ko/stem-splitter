@@ -1,0 +1,5 @@
+demucs
+fastapi
+uvicorn[standard]
+python-multipart
+soundfile
