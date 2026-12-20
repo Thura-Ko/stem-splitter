@@ -3,3 +3,8 @@ dist/
 .DS_Store
 .poplolli/
 *.log
+
+# Python backend
+server/.venv/
+server/__pycache__/
+server/*.wav

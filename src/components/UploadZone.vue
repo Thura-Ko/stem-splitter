@@ -1,9 +1,20 @@
 <script setup>
-import { ref } from 'vue'
+import { ref, computed } from 'vue'
+
+const props = defineProps({
+  mode: { type: String, default: 'fast' },
+  backendOnline: { type: Boolean, default: false },
+})
 
 const emit = defineEmits(['file'])
 const dragging = ref(false)
 const input = ref(null)
+
+const hint = computed(() =>
+  props.mode === 'ai' && props.backendOnline
+    ? 'MP3, WAV, OGG, FLAC, M4A — max 300 MB · processed locally by the demucs server on your machine'
+    : 'MP3, WAV, OGG, FLAC, M4A — max 300 MB · processed locally, nothing is uploaded',
+)
 
 function onDrop(e) {
   dragging.value = false
@@ -33,7 +44,7 @@ function pick() {
     <h2>Drop a song here</h2>
     <p>or</p>
     <button class="btn btn-primary" @click="pick">Choose audio file</button>
-    <p class="hint">MP3, WAV, OGG, FLAC, M4A — max 300 MB · processed locally, nothing is uploaded</p>
+    <p class="hint">{{ hint }}</p>
     <input ref="input" type="file" accept="audio/*" hidden @change="onInput" />
   </div>
 </template>

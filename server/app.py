@@ -90,14 +90,14 @@ async def separate(file: UploadFile = File(...)):
             # demucs' AudioFile (ffmpeg-backed), separation runs on CPU.
             with separate_lock:
                 from demucs.apply import apply_model
-                from demucs.audio import AudioFile, convert_audio
+                from demucs.audio import AudioFile
 
                 audio_file = AudioFile(in_path)
-                wav = audio_file.read(samplerate=model.samplerate, channels=2)
+                # streams=0 -> [C, T]; the default slice(None) adds a stream
+                # dim, which makes wav[None] 4-D and breaks apply_model.
+                wav = audio_file.read(streams=0, samplerate=model.samplerate, channels=2)
                 if wav is None or wav.shape[-1] == 0:
                     raise HTTPException(status_code=422, detail="Could not decode audio.")
-                wav = convert_audio(wav, int(audio_file.samplerate), model.samplerate, 2)
-
                 sources = apply_model(model, wav[None], progress=False, device="cpu")[0]
         except HTTPException:
             raise

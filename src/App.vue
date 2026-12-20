@@ -1,16 +1,19 @@
 <script setup>
-import { ref, onBeforeUnmount } from 'vue'
+import { ref, onMounted, onBeforeUnmount } from 'vue'
 import UploadZone from './components/UploadZone.vue'
 import Waveform from './components/Waveform.vue'
 import Transport from './components/Transport.vue'
 import { decodeAudio, splitStems, encodeWav, peakEnvelope } from './audio/engine.js'
 import { StemPlayer } from './audio/player.js'
+import { checkBackend, separateWithBackend } from './audio/backend.js'
 
 const file = ref(null)
 const processing = ref(false)
 const error = ref('')
 const stems = ref(null) // { instrumental, vocals, sampleRate, length, peaks... }
 const player = ref(null)
+const mode = ref('fast') // 'ai' (demucs backend) | 'fast' (client-side phase cancellation)
+const backend = ref(null) // null = offline, else health payload
 
 const state = ref({
   playing: false,
@@ -37,26 +40,49 @@ async function handleFile(f) {
   // Let the UI paint the spinner before the heavy split.
   await new Promise((r) => setTimeout(r, 30))
   try {
-    const buffer = await f.arrayBuffer()
-    const audio = await decodeAudio(buffer)
-    if (audio.numberOfChannels < 2) {
-      error.value = 'This file is mono — vocal removal needs stereo audio.'
-      processing.value = false
-      return
-    }
-    const split = splitStems(audio)
-    stems.value = {
-      ...split,
-      name: f.name.replace(/\.[^.]+$/, ''),
-      instPeaks: peakEnvelope(split.instrumental),
-      vocPeaks: peakEnvelope(split.vocals),
+    if (mode.value === 'ai') {
+      const result = await separateWithBackend(f)
+      stems.value = {
+        instrumental: result.instrumental,
+        vocals: result.vocals,
+        sampleRate: result.sampleRate,
+        length: result.instrumental.left.length,
+        name: f.name.replace(/\.[^.]+$/, ''),
+        instPeaks: peakEnvelope(result.instrumental),
+        vocPeaks: peakEnvelope(result.vocals),
+      }
+    } else {
+      const buffer = await f.arrayBuffer()
+      const audio = await decodeAudio(buffer)
+      if (audio.numberOfChannels < 2) {
+        error.value = 'This file is mono — vocal removal needs stereo audio.'
+        processing.value = false
+        return
+      }
+      const split = splitStems(audio)
+      stems.value = {
+        ...split,
+        name: f.name.replace(/\.[^.]+$/, ''),
+        instPeaks: peakEnvelope(split.instrumental),
+        vocPeaks: peakEnvelope(split.vocals),
+      }
     }
   } catch (e) {
     console.error(e)
-    error.value = 'Could not decode this audio file. Try MP3, WAV, OGG or FLAC.'
+    error.value = e?.message || 'Could not decode this audio file. Try MP3, WAV, OGG or FLAC.'
   } finally {
     processing.value = false
   }
+}
+
+function setMode(m) {
+  if (m === 'ai' && !backend.value) return
+  mode.value = m
+}
+
+async function refreshBackend() {
+  backend.value = await checkBackend()
+  if (!backend.value && mode.value === 'ai') mode.value = 'fast'
 }
 
 function onTime(t) {
@@ -141,6 +167,7 @@ function fmt(t) {
   return `${m}:${s.toString().padStart(2, '0')}`
 }
 
+onMounted(refreshBackend)
 onBeforeUnmount(destroyPlayer)
 </script>
 
@@ -150,17 +177,36 @@ onBeforeUnmount(destroyPlayer)
       <div class="logo">🎚️</div>
       <div>
         <h1>Stem Splitter</h1>
-        <p class="tagline">Remove vocals. Keep the music. 100% in your browser.</p>
+        <p class="tagline">Remove vocals. Keep the music.</p>
       </div>
     </header>
 
-    <UploadZone v-if="!stems" @file="handleFile" />
+    <div v-if="!stems" class="mode-toggle">
+      <button
+        class="mode-btn"
+        :class="{ active: mode === 'ai' }"
+        :disabled="!backend"
+        :title="backend ? 'demucs AI separation on your local server' : 'AI server offline — start it (see README)'"
+        @click="setMode('ai')"
+      >
+        🧠 AI (demucs)
+        <span v-if="backend" class="mode-dot dot-on" />
+        <span v-else class="mode-dot dot-off" />
+      </button>
+      <button class="mode-btn" :class="{ active: mode === 'fast' }" @click="setMode('fast')">
+        ⚡ Instant
+      </button>
+      <button class="mode-refresh" title="Re-check AI server" @click="refreshBackend">↻</button>
+    </div>
+
+    <UploadZone v-if="!stems" :mode="mode" :backend-online="!!backend" @file="handleFile" />
 
     <div v-if="error" class="error-banner">⚠️ {{ error }}</div>
 
     <div v-if="processing" class="processing">
       <div class="spinner" />
-      <p>Separating stems…</p>
+      <p v-if="mode === 'ai'">Separating with demucs… this can take a few minutes on CPU for a full song.</p>
+      <p v-else>Separating stems…</p>
     </div>
 
     <section v-if="stems && !processing" class="workspace">

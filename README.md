@@ -1,8 +1,16 @@
 # 🎚️ Stem Splitter
 
-A Vue 3 + Vite app that removes vocals from songs — entirely in your browser.
+A Vue 3 + Vite app that removes vocals from songs. Two modes:
 
-## How it works
+| Mode | Engine | Where it runs | Speed |
+| --- | --- | --- | --- |
+| ⚡ Instant | Phase cancellation (L/R correlation) | In the browser | Instant |
+| 🧠 AI (demucs) | [Demucs](https://github.com/adefossez/demucs) `htdemucs` model | Local Python server | Minutes per song (CPU) |
+
+The app probes the AI backend on load; if it's offline the AI toggle is
+disabled and everything falls back to Instant mode.
+
+## How Instant mode works
 
 Vocals in most commercial mixes are panned dead-center. The app computes a
 windowed correlation between the left and right channels:
@@ -12,24 +20,55 @@ windowed correlation between the left and right channels:
 - **Instrumental** → the stereo-difference (side) component plus the
   correlation-gated remainder, preserving bass and wide stereo content.
 
-Both stems are then playable in sync with real-time mute (gain crossfades),
-waveform seek, and 16-bit WAV export. No audio ever leaves your machine.
+Both stems are playable in sync with real-time mute (gain crossfades),
+waveform seek, and 16-bit WAV export. No audio ever leaves your machine —
+in AI mode the file is only sent to a server on `127.0.0.1`.
 
-## Run
+## Frontend
 
 ```bash
 npm install
-npm run dev
-```
-
-## Build
-
-```bash
+npm run dev      # http://localhost:5173
 npm run build
 npm run preview
 ```
 
+## AI backend (optional)
+
+Requires Python ≥ 3.10 and `ffmpeg`/`ffprobe` on `PATH`.
+
+```bash
+cd server
+python -m venv .venv
+./.venv/bin/pip install -r requirements.txt
+./.venv/bin/python -m uvicorn app:app --host 127.0.0.1 --port 8010
+```
+
+- `GET  /api/health` → model status
+- `POST /api/separate` → multipart upload; returns vocals + instrumental as base64 WAV
+
+The first run downloads the `htdemucs` weights (~80 MB) to `~/.cache/torch`.
+Separation runs on CPU and is serialized (one job at a time). The server
+listens on port **8010** — port 8000 is taken by another local app here.
+
+### This machine's setup
+
+Both services run via launchd so they survive reboots:
+
+- `com.stemsplitter.dev` — Vite dev server at <http://localhost:5199/>
+- `com.stemsplitter.server` — demucs backend at `127.0.0.1:8010`, launched
+  through `~/.stem-split-server.sh` (that script also puts Homebrew's
+  `ffmpeg` on `PATH`, which launchd's minimal environment lacks).
+
+Restart the backend after editing `server/app.py`:
+
+```bash
+launchctl remove com.stemsplitter.server
+launchctl load ~/Library/LaunchAgents/com.stemsplitter.server.plist
+tail -f /tmp/stem-splitter-server.log
+```
+
 ## Supported formats
 
-MP3, WAV, OGG, FLAC, M4A (stereo files only — mono audio has no phase
-information to separate on).
+MP3, WAV, OGG, FLAC, M4A. Instant mode needs stereo files (mono audio has no
+phase information to separate on); AI mode handles mono too.
