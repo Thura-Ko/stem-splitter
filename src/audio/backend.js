@@ -2,7 +2,9 @@
 
 import { base64ToChannels } from './engine.js'
 
-const BASE = 'http://127.0.0.1:8010'
+// In the standalone (embedded) Mac build, VITE_API_BASE points at the
+// bundled sidecar backend; in dev it falls back to the local uvicorn server.
+const BASE = import.meta.env.VITE_API_BASE || 'http://127.0.0.1:8010'
 
 export async function checkBackend() {
   const ctrl = new AbortController()

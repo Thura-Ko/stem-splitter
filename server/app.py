@@ -221,28 +221,48 @@ async def youtube(url: str = Form(...)):
         raise HTTPException(status_code=503, detail="ffmpeg is not available on the server.")
 
     with tempfile.TemporaryDirectory() as tmpdir:
-        try:
-            dl = subprocess.run(
-                [
-                    sys.executable, "-m", "yt_dlp",
-                    "-f", "bestaudio[ext=m4a]/bestaudio/best",
-                    "--no-playlist",
-                    "-o", os.path.join(tmpdir, "audio.%(ext)s"),
-                    url.strip(),
-                ],
-                capture_output=True,
-                text=True,
-                timeout=1800,
-            )
-        except subprocess.TimeoutExpired:
-            raise HTTPException(status_code=504, detail="Download timed out after 30 minutes.")
+        if getattr(sys, "frozen", False):
+            # PyInstaller sidecar: sys.executable is the app binary, not a
+            # python interpreter, so use yt-dlp's Python API in-process.
+            import yt_dlp
+
+            try:
+                with yt_dlp.YoutubeDL({
+                    "format": "bestaudio[ext=m4a]/bestaudio/best",
+                    "noplaylist": True,
+                    "outtmpl": os.path.join(tmpdir, "audio.%(ext)s"),
+                    "quiet": True,
+                    "no_warnings": True,
+                }) as ydl:
+                    ydl.download([url.strip()])
+                dl_rc, dl_err = 0, ""
+            except Exception as exc:  # noqa: BLE001
+                dl_rc, dl_err = 1, str(exc)
+        else:
+            try:
+                dl = subprocess.run(
+                    [
+                        sys.executable, "-m", "yt_dlp",
+                        "-f", "bestaudio[ext=m4a]/bestaudio/best",
+                        "--no-playlist",
+                        "-o", os.path.join(tmpdir, "audio.%(ext)s"),
+                        url.strip(),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=1800,
+                )
+                dl_rc = dl.returncode
+                dl_err = dl.stderr or dl.stdout or ""
+            except subprocess.TimeoutExpired:
+                raise HTTPException(status_code=504, detail="Download timed out after 30 minutes.")
 
         downloaded = [
             os.path.join(tmpdir, name)
             for name in os.listdir(tmpdir)
         ]
-        if dl.returncode != 0 or not downloaded:
-            tail = (dl.stderr or dl.stdout or "").strip().splitlines()[-3:]
+        if dl_rc != 0 or not downloaded:
+            tail = dl_err.strip().splitlines()[-3:]
             raise HTTPException(
                 status_code=422,
                 detail="Could not download this video: " + " | ".join(tail),

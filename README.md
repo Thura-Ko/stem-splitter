@@ -95,24 +95,33 @@ playlists are ignored (`--no-playlist`).
 The `native/` directory contains a [Tauri 2](https://tauri.app) wrapper that
 packages the Vue frontend into a native macOS `.app`. Tauri uses the system
 WKWebView instead of bundling Chromium, and the release profile enables
-`lto`, `opt-level = "s"`, `strip` and `panic = "abort"`, keeping the bundle
-small.
+`lto`, `opt-level = "s"`, `strip` and `panic = "abort"`.
 
-Build it (requires Rust via Homebrew; the frontend `dist/` must be built first):
+### Fully self-contained build (backend embedded)
+
+The Python/demucs backend is bundled *inside* the .app as a PyInstaller
+sidecar binary (ffmpeg + HTDemucs-6s weights included). On launch the Rust
+shell auto-spawns the sidecar on `127.0.0.1:8010` and terminates it (plus
+any orphaned copies from previous runs) when the app quits — no Python,
+venv, or launchd service needed on the target machine.
 
 ```bash
+# 1. Build the PyInstaller sidecar (~612 MB, first run downloads the model)
+./native/build_backend.sh
+
+# 2. Build the frontend, Rust shell, and bundle
 export PATH=$HOME/.homebrew/bin:$PATH
 npm run build
 cargo build --release --manifest-path native/Cargo.toml
 cd native && npx tauri bundle --bundles app
-# → native/target/release/bundle/macos/Stem Splitter.app
+# → native/target/release/bundle/macos/Stem Splitter.app  (~1.1 GB)
 ```
 
-**Design note — the Python backend stays separate.** The heavy lifting
-(torch + demucs, ~800 MB venv) can't sensibly live inside the .app; bundling
-it would push the app past 1 GB. Instead the app is a thin native shell that
-talks to the FastAPI backend on `127.0.0.1:8010` (CORS is pre-configured for
-`tauri://localhost`). Start the backend with the launchd service
-(`com.stemsplitter.server`) or `server/.venv/bin/uvicorn app:app --port 8010`
-before using the app. The trade-off: the .app is tiny, but the machine running
-it must also have the Python backend up.
+The app is unsigned: on first launch, right-click → Open to get past
+Gatekeeper.
+
+**Trade-off:** the .app is ~1.1 GB because torch + the demucs model travel
+with it. If you prefer a tiny shell that talks to a separately running
+backend, skip step 1 and run the FastAPI server yourself
+(`server/.venv/bin/uvicorn app:app --port 8010`); the app reuses a backend
+already listening on that port instead of spawning its own sidecar.

@@ -2908,6 +2908,7 @@ checksum = "ff7589a1859b09232522bb9edf076ca7fcf14ded96685d3fa629db73023ffbb7"
 name = "stemsplitter"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "serde_json",
  "tauri",
  "tauri-build",

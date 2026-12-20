@@ -12,3 +12,6 @@ server/*.wav
 # Rust / Tauri
 native/target/
 gen/
+
+# PyInstaller backend sidecar output (built by native/build_backend.sh)
+native/backend-dist/
