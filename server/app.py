@@ -15,15 +15,17 @@ from __future__ import annotations
 import base64
 import io
 import os
+import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 from contextlib import asynccontextmanager
 
 import numpy as np
 import soundfile as sf
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 
 # htdemucs_6s gives six sources: drums, bass, other, guitar, piano, vocals.
@@ -57,7 +59,12 @@ app = FastAPI(title="Stem Splitter API", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://localhost:5199", "http://127.0.0.1:5173", "http://127.0.0.1:5199"],
+    allow_origins=[
+        "http://localhost:5173", "http://localhost:5199",
+        "http://127.0.0.1:5173", "http://127.0.0.1:5199",
+        # Tauri 2 macOS webview origin
+        "tauri://localhost", "http://tauri.localhost",
+    ],
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -177,6 +184,102 @@ async def extract_audio(file: UploadFile = File(...)):
         "sampleRate": 44100,
         "audio": base64.b64encode(wav_bytes).decode("ascii"),
         "filename": os.path.splitext(file.filename or "audio")[0] + ".wav",
+    }
+
+
+ALLOWED_YT_HOSTS = {
+    "youtube.com", "www.youtube.com", "youtu.be",
+    "music.youtube.com", "m.youtube.com",
+}
+
+
+@app.post("/api/youtube")
+async def youtube(url: str = Form(...)):
+    """Download audio for a YouTube/YouTube Music URL and return it as WAV.
+
+    Uses yt-dlp for the download, then ffmpeg to normalize to 44.1 kHz
+    stereo 16-bit WAV so the result feeds straight into stem separation.
+    """
+    import importlib.util
+    from urllib.parse import urlparse
+
+    parsed = urlparse(url.strip())
+    if parsed.scheme not in ("http", "https") or (parsed.hostname or "") not in ALLOWED_YT_HOSTS:
+        raise HTTPException(
+            status_code=400,
+            detail="Please paste a valid YouTube or YouTube Music link.",
+        )
+
+    if importlib.util.find_spec("yt_dlp") is None:
+        raise HTTPException(
+            status_code=503,
+            detail="yt-dlp is not installed on the server. Run: server/.venv/bin/pip install yt-dlp",
+        )
+
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        raise HTTPException(status_code=503, detail="ffmpeg is not available on the server.")
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        try:
+            dl = subprocess.run(
+                [
+                    sys.executable, "-m", "yt_dlp",
+                    "-f", "bestaudio[ext=m4a]/bestaudio/best",
+                    "--no-playlist",
+                    "-o", os.path.join(tmpdir, "audio.%(ext)s"),
+                    url.strip(),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=1800,
+            )
+        except subprocess.TimeoutExpired:
+            raise HTTPException(status_code=504, detail="Download timed out after 30 minutes.")
+
+        downloaded = [
+            os.path.join(tmpdir, name)
+            for name in os.listdir(tmpdir)
+        ]
+        if dl.returncode != 0 or not downloaded:
+            tail = (dl.stderr or dl.stdout or "").strip().splitlines()[-3:]
+            raise HTTPException(
+                status_code=422,
+                detail="Could not download this video: " + " | ".join(tail),
+            )
+
+        src_path = downloaded[0]
+        out_path = os.path.join(tmpdir, "out.wav")
+        enc = subprocess.run(
+            [
+                ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+                "-i", src_path,
+                "-vn", "-ac", "2", "-ar", "44100",
+                "-acodec", "pcm_s16le",
+                out_path,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=600,
+        )
+        if enc.returncode != 0 or not os.path.exists(out_path):
+            tail = (enc.stderr or "").strip().splitlines()[-3:]
+            raise HTTPException(
+                status_code=422,
+                detail="Could not convert the downloaded audio: " + " | ".join(tail),
+            )
+
+        with open(out_path, "rb") as f:
+            wav_bytes = f.read()
+
+    # Use the video ID as the filename stem (yt-dlp output is quiet by default).
+    stem = parsed.query.split("v=")[-1].split("&")[0] if "v=" in parsed.query else parsed.path.rsplit("/", 1)[-1]
+    title = re.sub(r"[^A-Za-z0-9_-]+", "_", stem or "youtube")[:60].strip("_") or "youtube"
+
+    return {
+        "sampleRate": 44100,
+        "audio": base64.b64encode(wav_bytes).decode("ascii"),
+        "filename": f"{title}.wav",
     }
 
 

@@ -1,7 +1,7 @@
 <script setup>
 import { ref, reactive, computed, onMounted, onBeforeUnmount } from 'vue'
 import Waveform from './components/Waveform.vue'
-import { checkBackend, separateWithBackend, extractAudioFromVideo, encodeWithBackend } from './audio/backend.js'
+import { checkBackend, separateWithBackend, extractAudioFromVideo, encodeWithBackend, fetchYoutube } from './audio/backend.js'
 import { splitStems, encodeWav, mixStems, peakEnvelope } from './audio/engine.js'
 import { StemPlayer } from './audio/player.js'
 
@@ -93,6 +93,28 @@ async function extractAudio() {
     status.value = ''
   } finally {
     extracting.value = false
+  }
+}
+
+const youtubeUrl = ref('')
+const fetchingYoutube = ref(false)
+
+async function fetchYoutubeTrack() {
+  const url = youtubeUrl.value.trim()
+  if (!url || fetchingYoutube.value) return
+  fetchingYoutube.value = true
+  status.value = 'Fetching audio from YouTube… (can take a minute)'
+  clearError()
+  try {
+    const { channels, sampleRate, filename } = await fetchYoutube(url)
+    const blob = encodeWav(sampleRate, channels.left, channels.right, 'pcm16')
+    audioFile.value = { file: new File([blob], filename, { type: 'audio/wav' }), name: filename }
+    status.value = 'Audio fetched from YouTube — ready to separate'
+  } catch (err) {
+    error.value = err.message
+    status.value = ''
+  } finally {
+    fetchingYoutube.value = false
   }
 }
 
@@ -393,6 +415,18 @@ onBeforeUnmount(() => {
         <span class="hint">get the song's audio to separate</span>
       </div>
       <div class="field-row">
+        <input
+          class="field-input"
+          type="text"
+          placeholder="Paste a YouTube or YouTube Music link…"
+          v-model="youtubeUrl"
+          @keyup.enter="fetchYoutubeTrack"
+        />
+        <button class="btn btn-primary" :disabled="!youtubeUrl || fetchingYoutube || !backendOnline" @click="fetchYoutubeTrack">
+          {{ fetchingYoutube ? 'Fetching…' : 'Fetch Audio' }}
+        </button>
+      </div>
+      <div class="field-row" style="margin-top: 8px">
         <input ref="videoInput" type="file" accept="video/*,.mp4,.mkv,.mov,.webm,.avi,.flv" hidden @change="onVideoPicked" />
         <button class="btn" @click="videoInput.click()">🎬 Video file…</button>
         <span v-if="videoFile" class="hint" style="font-size: 13px; color: var(--text-dim)">{{ videoFile.name }}</span>
@@ -402,7 +436,7 @@ onBeforeUnmount(() => {
         </button>
       </div>
       <p class="tip" style="text-align: left; margin-top: 8px">
-        YouTube links can't be fetched directly (the app runs offline). Download the video first, then pick it here.
+        Paste a YouTube link and hit <b>Fetch Audio</b> (needs internet), or pick a local video file to extract its audio.
       </p>
     </div>
 

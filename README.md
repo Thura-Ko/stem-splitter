@@ -72,3 +72,47 @@ tail -f /tmp/stem-splitter-server.log
 
 MP3, WAV, OGG, FLAC, M4A. Instant mode needs stereo files (mono audio has no
 phase information to separate on); AI mode handles mono too.
+
+## YouTube fetch
+
+Paste any YouTube URL (watch, youtu.be, Shorts, music.youtube.com) into the
+**Video / YouTube** field and hit **Fetch Audio**. The backend endpoint
+`POST /api/youtube` downloads the best audio stream with
+[yt-dlp](https://github.com/yt-dlp/yt-dlp) and re-encodes it to a 44.1 kHz
+stereo WAV via ffmpeg, so the result can be sent straight to stem separation.
+
+Install the dependency once:
+
+```bash
+server/.venv/bin/pip install yt-dlp
+```
+
+Only the YouTube domains are accepted (allow-list validated server-side);
+playlists are ignored (`--no-playlist`).
+
+## Standalone Mac app (Tauri)
+
+The `native/` directory contains a [Tauri 2](https://tauri.app) wrapper that
+packages the Vue frontend into a native macOS `.app`. Tauri uses the system
+WKWebView instead of bundling Chromium, and the release profile enables
+`lto`, `opt-level = "s"`, `strip` and `panic = "abort"`, keeping the bundle
+small.
+
+Build it (requires Rust via Homebrew; the frontend `dist/` must be built first):
+
+```bash
+export PATH=$HOME/.homebrew/bin:$PATH
+npm run build
+cargo build --release --manifest-path native/Cargo.toml
+cd native && npx tauri bundle --bundles app
+# → native/target/release/bundle/macos/Stem Splitter.app
+```
+
+**Design note — the Python backend stays separate.** The heavy lifting
+(torch + demucs, ~800 MB venv) can't sensibly live inside the .app; bundling
+it would push the app past 1 GB. Instead the app is a thin native shell that
+talks to the FastAPI backend on `127.0.0.1:8010` (CORS is pre-configured for
+`tauri://localhost`). Start the backend with the launchd service
+(`com.stemsplitter.server`) or `server/.venv/bin/uvicorn app:app --port 8010`
+before using the app. The trade-off: the .app is tiny, but the machine running
+it must also have the Python backend up.

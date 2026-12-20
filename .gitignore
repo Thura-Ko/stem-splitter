@@ -8,3 +8,7 @@ dist/
 server/.venv/
 server/__pycache__/
 server/*.wav
+
+# Rust / Tauri
+native/target/
+gen/

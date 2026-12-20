@@ -83,6 +83,35 @@ export async function extractAudioFromVideo(file) {
   }
 }
 
+/**
+ * Download a song's audio from a YouTube / YouTube Music URL via the
+ * backend's yt-dlp endpoint. Returns { sampleRate, channels, filename }.
+ */
+export async function fetchYoutube(url) {
+  const form = new FormData()
+  form.append('url', url)
+
+  let res
+  try {
+    // Long timeout: downloading a full song can take a while.
+    res = await fetch(`${BASE}/api/youtube`, { method: 'POST', body: form })
+  } catch {
+    throw new Error('Could not reach the AI backend to fetch YouTube audio.')
+  }
+
+  if (!res.ok) {
+    throw new Error(await errorDetail(res))
+  }
+
+  const data = await res.json()
+  const channels = await base64ToChannels(data.audio)
+  return {
+    sampleRate: data.sampleRate,
+    channels,
+    filename: data.filename || 'youtube.wav',
+  }
+}
+
 async function errorDetail(res) {
   let detail = `Backend error (${res.status})`
   try {
