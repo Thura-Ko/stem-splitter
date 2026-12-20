@@ -1,26 +1,8 @@
 // Client for the local demucs backend (server/app.py).
 
-const BASE = 'http://127.0.0.1:8010'
+import { base64ToChannels } from './engine.js'
 
-/** Decode a base64-encoded 16-bit WAV into { left, right } Float32 channels. */
-async function base64ToChannels(b64, AudioCtx) {
-  const bin = atob(b64)
-  const bytes = new Uint8Array(bin.length)
-  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
-  const buffer = bytes.buffer
-  const ctx = new AudioCtx()
-  try {
-    const decoded = await ctx.decodeAudioData(buffer)
-    const channels = []
-    for (let c = 0; c < decoded.numberOfChannels; c++) {
-      channels.push(decoded.getChannelData(c).slice())
-    }
-    if (channels.length === 1) channels.push(channels[0])
-    return { left: channels[0], right: channels[1] }
-  } finally {
-    ctx.close()
-  }
-}
+const BASE = 'http://127.0.0.1:8010'
 
 export async function checkBackend() {
   const ctrl = new AbortController()
@@ -37,8 +19,9 @@ export async function checkBackend() {
 }
 
 /**
- * Separate a file with demucs on the backend.
- * Returns { instrumental: {left, right}, vocals: {left, right}, sampleRate }.
+ * Separate a file with demucs on the backend (6-source htdemucs_6s).
+ * Returns { sampleRate, stems: { [sourceName]: { left, right } } } with keys
+ * like vocals, drums, bass, other, guitar, piano.
  * Throws Error with a user-friendly message on failure.
  */
 export async function separateWithBackend(file) {
@@ -54,24 +37,57 @@ export async function separateWithBackend(file) {
   }
 
   if (!res.ok) {
-    let detail = `Backend error (${res.status})`
-    try {
-      const j = await res.json()
-      if (j.detail) detail = j.detail
-    } catch { /* keep default */ }
-    throw new Error(detail)
+    throw new Error(await errorDetail(res))
   }
 
   const data = await res.json()
-  const AudioCtx = window.AudioContext || window.webkitAudioContext
-  const [vocals, instrumental] = await Promise.all([
-    base64ToChannels(data.stems.vocals, AudioCtx),
-    base64ToChannels(data.stems.instrumental, AudioCtx),
-  ])
+  const stems = {}
+  await Promise.all(
+    Object.entries(data.stems).map(async ([name, b64]) => {
+      stems[name] = await base64ToChannels(b64)
+    }),
+  )
 
   return {
     sampleRate: data.sampleRate,
-    vocals,
-    instrumental,
+    model: data.model,
+    stems,
   }
+}
+
+/**
+ * Extract the audio track from a video file via the backend's ffmpeg endpoint.
+ * Returns { sampleRate, channels: { left, right }, filename }.
+ */
+export async function extractAudioFromVideo(file) {
+  const form = new FormData()
+  form.append('file', file)
+
+  let res
+  try {
+    res = await fetch(`${BASE}/api/extract-audio`, { method: 'POST', body: form })
+  } catch {
+    throw new Error('Could not reach the AI backend to extract audio.')
+  }
+
+  if (!res.ok) {
+    throw new Error(await errorDetail(res))
+  }
+
+  const data = await res.json()
+  const channels = await base64ToChannels(data.audio)
+  return {
+    sampleRate: data.sampleRate,
+    channels,
+    filename: data.filename || 'audio.wav',
+  }
+}
+
+async function errorDetail(res) {
+  let detail = `Backend error (${res.status})`
+  try {
+    const j = await res.json()
+    if (j.detail) detail = j.detail
+  } catch { /* keep default */ }
+  return detail
 }

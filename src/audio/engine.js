@@ -1,14 +1,11 @@
 /**
  * Stem splitter audio engine.
  *
- * Uses the classic stereo phase-cancellation technique for vocal removal:
- *   - Instrumental (karaoke) = L - R   → sum of center-inverted channels
- *   - Vocal (acapella)      = mid-signal extracted via cancellation residual
- *
- * For each sample: mid = (L+R)/2 and side = (L-R)/2.
- * Correlated energy between L and R is attributed to "center" (vocals),
- * anti-phase energy to "sides" (instruments). A smoothed correlation weight
- * blends the two, which preserves bass/mono content much better than raw L-R.
+ * Two separation paths:
+ *  1. AI (preferred): demucs backend returns six named stems as WAV data.
+ *  2. Instant fallback: classic stereo phase-cancellation for vocal removal
+ *     (mid = vocals-ish, side = instruments-ish), used only when the local
+ *     AI backend is offline.
  */
 
 const FFT_SIZE = 4096
@@ -20,6 +17,29 @@ export async function decodeAudio(arrayBuffer) {
   const ctx = new (window.AudioContext || window.webkitAudioContext)()
   try {
     return await ctx.decodeAudioData(arrayBuffer)
+  } finally {
+    ctx.close()
+  }
+}
+
+/** Decode base64 audio data (e.g. from the backend) into { left, right }. */
+export async function base64ToChannels(b64) {
+  const bin = atob(b64)
+  const bytes = new Uint8Array(bin.length)
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
+  return base64BufferToChannels(bytes.buffer)
+}
+
+async function base64BufferToChannels(buffer) {
+  const ctx = new (window.AudioContext || window.webkitAudioContext)()
+  try {
+    const decoded = await ctx.decodeAudioData(buffer)
+    const channels = []
+    for (let c = 0; c < decoded.numberOfChannels; c++) {
+      channels.push(decoded.getChannelData(c).slice())
+    }
+    if (channels.length === 1) channels.push(channels[0])
+    return { left: channels[0], right: channels[1] }
   } finally {
     ctx.close()
   }
@@ -138,11 +158,13 @@ function applyEdgeFade(l, r, fadeLen, sampleRate) {
 }
 
 /**
- * Encode Float32 stereo channel data as a 16-bit PCM WAV blob.
+ * Encode Float32 stereo channel data as a WAV blob.
+ * subtype: 'pcm16' (16-bit PCM) or 'float32' (32-bit float, format tag 3).
  */
-export function encodeWav(sampleRate, left, right) {
+export function encodeWav(sampleRate, left, right, subtype = 'pcm16') {
+  const isFloat = subtype === 'float32'
+  const bytesPerSample = isFloat ? 4 : 2
   const numFrames = left.length
-  const bytesPerSample = 2
   const dataSize = numFrames * 2 * bytesPerSample
   const buffer = new ArrayBuffer(44 + dataSize)
   const view = new DataView(buffer)
@@ -155,28 +177,50 @@ export function encodeWav(sampleRate, left, right) {
   view.setUint32(4, 36 + dataSize, true)
   writeStr(8, 'WAVE')
   writeStr(12, 'fmt ')
-  view.setUint32(16, 16, true) // PCM chunk size
-  view.setUint16(20, 1, true) // format = PCM
+  view.setUint32(16, 16, true) // fmt chunk size
+  view.setUint16(20, isFloat ? 3 : 1, true) // format: 3 = IEEE float, 1 = PCM
   view.setUint16(22, 2, true) // channels
   view.setUint32(24, sampleRate, true)
   view.setUint32(28, sampleRate * 2 * bytesPerSample, true) // byte rate
   view.setUint16(32, 2 * bytesPerSample, true) // block align
-  view.setUint16(34, 16, true) // bits per sample
+  view.setUint16(34, bytesPerSample * 8, true) // bits per sample
   writeStr(36, 'data')
   view.setUint32(40, dataSize, true)
 
   let offset = 44
   for (let i = 0; i < numFrames; i++) {
-    view.setInt16(offset, clampSample(left[i]) * 0x7fff, true)
-    offset += 2
-    view.setInt16(offset, clampSample(right[i]) * 0x7fff, true)
-    offset += 2
+    if (isFloat) {
+      view.setFloat32(offset, left[i], true)
+      view.setFloat32(offset + 4, right[i], true)
+      offset += 8
+    } else {
+      view.setInt16(offset, clampSample(left[i]) * 0x7fff, true)
+      view.setInt16(offset + 2, clampSample(right[i]) * 0x7fff, true)
+      offset += 4
+    }
   }
   return new Blob([buffer], { type: 'audio/wav' })
 }
 
-function clampSample(v) {
-  return v < -1 ? -1 : v > 1 ? 1 : v
+/** Mix several { left, right } stem channel objects into one summed pair. */
+export function mixStems(stems) {
+  if (stems.length === 0) return null
+  const length = stems[0].left.length
+  const sampleRate = stems[0].sampleRate ?? null
+  const l = new Float32Array(length)
+  const r = new Float32Array(length)
+  for (const s of stems) {
+    for (let i = 0; i < length; i++) {
+      l[i] += s.left[i]
+      r[i] += s.right[i]
+    }
+  }
+  // Soft-clip to keep the mix inside [-1, 1] without harsh distortion.
+  for (let i = 0; i < length; i++) {
+    l[i] = Math.tanh(l[i] * 0.9)
+    r[i] = Math.tanh(r[i] * 0.9)
+  }
+  return { left: l, right: r, sampleRate }
 }
 
 /**
@@ -199,4 +243,8 @@ export function peakEnvelope(channels, buckets = 600) {
     peaks[b] = peak
   }
   return peaks
+}
+
+function clampSample(v) {
+  return v < -1 ? -1 : v > 1 ? 1 : v
 }

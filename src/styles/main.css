@@ -240,3 +240,110 @@ body {
     transform: rotate(360deg);
   }
 }
+/* ---- Screenshot-style layout (added for 6-stem UI) ---- */
+
+.status-pill {
+  display: inline-flex; align-items: center; gap: 8px;
+  font-size: 12px; font-weight: 600; color: var(--text-dim);
+  white-space: nowrap;
+}
+.dot.on { background: #3fd180; box-shadow: 0 0 8px rgba(63, 209, 128, 0.8); }
+.dot.off { background: var(--danger); }
+
+.section {
+  margin: 22px 0;
+  padding: 16px 18px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+}
+.section-label {
+  font-size: 11px; font-weight: 800; letter-spacing: 0.12em;
+  text-transform: uppercase; color: var(--text-dim);
+  margin-bottom: 12px;
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+}
+.section-label .hint { font-weight: 500; letter-spacing: 0; text-transform: none; }
+.section-label .grow { flex: 1; }
+
+.field-row {
+  display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+.field-row:last-child { margin-bottom: 0; }
+.field-label {
+  font-size: 11px; font-weight: 800; letter-spacing: 0.1em;
+  text-transform: uppercase; color: var(--text-dim);
+  min-width: 110px;
+}
+.field-input {
+  flex: 1; min-width: 220px;
+  padding: 10px 12px; border-radius: 10px;
+  background: var(--bg); border: 1px solid var(--border);
+  color: var(--text); font-size: 13px;
+}
+.field-input:focus { outline: none; border-color: var(--accent); }
+select.field-input { flex: 0 0 auto; min-width: 0; cursor: pointer; }
+
+.stem-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+  gap: 10px;
+}
+.stem-chip {
+  display: flex; align-items: center; justify-content: center; gap: 8px;
+  padding: 10px 12px; border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text-dim);
+  font-size: 13px; font-weight: 600;
+  cursor: pointer;
+  transition: border-color 0.15s, color 0.15s, background 0.15s;
+  user-select: none;
+}
+.stem-chip:hover { border-color: #3c4155; }
+.stem-chip.active { color: var(--text); background: #1b1e2c; }
+.stem-chip .dot { width: 8px; height: 8px; }
+
+.fader-row {
+  display: flex; align-items: center; gap: 12px;
+  margin-bottom: 10px;
+}
+.fader-row:last-child { margin-bottom: 0; }
+.fader-name {
+  flex: 0 0 160px;
+  display: flex; align-items: center; gap: 8px;
+  font-size: 13px; font-weight: 700;
+}
+.fader-row input[type="range"] {
+  flex: 1; accent-color: var(--accent); cursor: pointer;
+}
+.fader-val { flex: 0 0 42px; text-align: right; font-size: 12px; color: var(--text-dim); }
+
+.result-row {
+  display: flex; align-items: center; gap: 12px;
+  margin-bottom: 10px; flex-wrap: wrap;
+}
+.result-row:last-child { margin-bottom: 0; }
+.result-name {
+  flex: 0 0 150px;
+  display: flex; align-items: center; gap: 8px;
+  font-size: 14px; font-weight: 700;
+}
+.result-wave { flex: 1; min-width: 240px; }
+.result-actions { display: flex; gap: 8px; flex-shrink: 0; }
+
+.progress-wrap {
+  margin-top: 14px;
+}
+.progress-bar {
+  height: 8px; border-radius: 6px;
+  background: var(--bg); overflow: hidden;
+  border: 1px solid var(--border);
+}
+.progress-bar > div {
+  height: 100%;
+  background: linear-gradient(90deg, var(--accent), var(--accent-bright));
+  border-radius: 6px;
+  transition: width 0.2s ease;
+}

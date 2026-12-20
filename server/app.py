@@ -1,11 +1,12 @@
 """Local demucs stem-separation backend for Stem Splitter.
 
 Run with:
-    server/.venv/bin/uvicorn app:app --host 127.0.0.1 --port 8000
+    server/.venv/bin/uvicorn app:app --host 127.0.0.1 --port 8010
 
 Endpoints:
     GET  /api/health          -> {"status": "ok", "model_loaded": bool}
-    POST /api/separate        -> multipart file upload; JSON with stems as WAV base64
+    POST /api/separate        -> multipart file upload; JSON with 6 stems as WAV base64
+    POST /api/extract-audio   -> multipart video upload; extracts audio track via ffmpeg
 """
 
 from __future__ import annotations
@@ -13,6 +14,8 @@ from __future__ import annotations
 import base64
 import io
 import os
+import shutil
+import subprocess
 import tempfile
 import threading
 from contextlib import asynccontextmanager
@@ -22,8 +25,10 @@ import soundfile as sf
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 
-MODEL_NAME = os.environ.get("DEMUCS_MODEL", "htdemucs")
-MAX_UPLOAD_BYTES = 300 * 1024 * 1024  # 300 MB, matches the frontend cap
+# htdemucs_6s gives six sources: drums, bass, other, guitar, piano, vocals.
+# The UI's "Violin/Str/Other" chip maps to the model's "other" source.
+MODEL_NAME = os.environ.get("DEMUCS_MODEL", "htdemucs_6s")
+MAX_UPLOAD_BYTES = 500 * 1024 * 1024  # 500 MB (videos can be large)
 
 state: dict = {"model": None, "loading": False}
 separate_lock = threading.Lock()  # demucs is not re-entrant; serialize requests
@@ -64,6 +69,7 @@ def health():
         "model": MODEL_NAME,
         "model_loaded": state["model"] is not None,
         "model_loading": state["loading"],
+        "sources": getattr(state["model"], "sources", None),
     }
 
 
@@ -78,7 +84,7 @@ async def separate(file: UploadFile = File(...)):
 
     data = await file.read()
     if len(data) > MAX_UPLOAD_BYTES:
-        raise HTTPException(status_code=413, detail="File exceeds 300 MB limit.")
+        raise HTTPException(status_code=413, detail="File exceeds 500 MB limit.")
 
     with tempfile.TemporaryDirectory() as tmpdir:
         in_path = os.path.join(tmpdir, "input")
@@ -106,30 +112,74 @@ async def separate(file: UploadFile = File(...)):
 
         stems = {}
         sr = model.samplerate
-        # demucs sources for htdemucs: ['drums', 'bass', 'other', 'vocals']
-        # Instrumental = sum of all non-vocal sources.
-        names = model.sources
-        try:
-            voc_idx = names.index("vocals")
-        except ValueError:
-            raise HTTPException(status_code=500, detail="Model has no vocals source.")
-
-        voc = sources[voc_idx]
-        inst = sources.sum(dim=0) - voc
-
-        for key, arr in (("vocals", voc), ("instrumental", inst)):
+        # Return every model source as a 16-bit WAV, keyed by source name.
+        for name, arr in zip(model.sources, sources):
             audio = arr.numpy().T.astype(np.float32)  # (samples, channels)
             buf = io.BytesIO()
             sf.write(buf, audio, sr, format="WAV", subtype="PCM_16")
-            stems[key] = base64.b64encode(buf.getvalue()).decode("ascii")
+            stems[name] = base64.b64encode(buf.getvalue()).decode("ascii")
 
         return {
             "sampleRate": sr,
+            "model": MODEL_NAME,
             "stems": stems,
         }
+
+
+@app.post("/api/extract-audio")
+async def extract_audio(file: UploadFile = File(...)):
+    """Extract the audio track from an uploaded video file via ffmpeg.
+
+    Returns the extracted audio as a base64-encoded WAV (44.1 kHz stereo).
+    """
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        raise HTTPException(status_code=500, detail="ffmpeg is not available on the server.")
+
+    data = await file.read()
+    if len(data) == 0:
+        raise HTTPException(status_code=422, detail="Uploaded file is empty.")
+    if len(data) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="File exceeds 500 MB limit.")
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        # demucs' AudioFile keeps a suffix to pick the right decoder; keep it.
+        suffix = os.path.splitext(file.filename or "video.mp4")[1] or ".mp4"
+        in_path = os.path.join(tmpdir, f"input{suffix}")
+        out_path = os.path.join(tmpdir, "audio.wav")
+        with open(in_path, "wb") as f:
+            f.write(data)
+
+        proc = subprocess.run(
+            [
+                ffmpeg, "-y", "-i", in_path,
+                "-vn",                    # drop video
+                "-ac", "2", "-ar", "44100",
+                "-acodec", "pcm_s16le",
+                out_path,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=600,
+        )
+        if proc.returncode != 0 or not os.path.exists(out_path):
+            tail = (proc.stderr or "").strip().splitlines()[-3:]
+            raise HTTPException(
+                status_code=422,
+                detail="Could not extract audio from this file: " + " | ".join(tail),
+            )
+
+        with open(out_path, "rb") as f:
+            wav_bytes = f.read()
+
+    return {
+        "sampleRate": 44100,
+        "audio": base64.b64encode(wav_bytes).decode("ascii"),
+        "filename": os.path.splitext(file.filename or "audio")[0] + ".wav",
+    }
 
 
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run(app, host="127.0.0.1", port=8000)
+    uvicorn.run(app, host="127.0.0.1", port=8010)

@@ -1,34 +1,43 @@
 /**
  * Playback manager built on Web Audio API.
  *
- * Plays both stems simultaneously through independent GainNodes so the UI
- * can mute/unmute vocals and instrumental in real time with crossfades.
+ * Plays any number of stems simultaneously, each through its own GainNode,
+ * so the mixer can adjust per-stem volume and results rows can play a single
+ * stem or all stems together ("Play All").
+ *
+ * stems: { [key]: { left: Float32Array, right: Float32Array, sampleRate } }
+ * gains: { [key]: number } 0..1 playback volume per stem
  */
 export class StemPlayer {
-  constructor(stems) {
-    this.stems = stems
+  constructor(stems, gains = {}) {
+    const first = Object.values(stems)[0]
+    if (!first) throw new Error('StemPlayer requires at least one stem')
+
+    this.keys = Object.keys(stems)
     this.ctx = new (window.AudioContext || window.webkitAudioContext)()
-    this.duration = stems.length / stems.sampleRate
+    this.duration = first.left.length / first.sampleRate
+    this.sampleRate = first.sampleRate
 
-    this.gainInst = this.ctx.createGain()
-    this.gainVoc = this.ctx.createGain()
-    this.gainInst.connect(this.ctx.destination)
-    this.gainVoc.connect(this.ctx.destination)
+    this.gains = {}
+    this.buffers = {}
+    for (const key of this.keys) {
+      const s = stems[key]
+      this.gains[key] = this.ctx.createGain()
+      this.gains[key].gain.value = gains[key] ?? 1
+      this.gains[key].connect(this.ctx.destination)
 
-    this.instBuffer = this.ctx.createBuffer(2, stems.length, stems.sampleRate)
-    this.instBuffer.copyToChannel(stems.instrumental.left, 0)
-    this.instBuffer.copyToChannel(stems.instrumental.right, 1)
-    this.vocBuffer = this.ctx.createBuffer(2, stems.length, stems.sampleRate)
-    this.vocBuffer.copyToChannel(stems.vocals.left, 0)
-    this.vocBuffer.copyToChannel(stems.vocals.right, 1)
+      const buf = this.ctx.createBuffer(2, s.left.length, first.sampleRate)
+      buf.copyToChannel(s.left, 0)
+      buf.copyToChannel(s.right, 1)
+      this.buffers[key] = buf
+    }
 
     this.nodes = []
     this.startedAt = 0
     this.offset = 0 // seconds into track when stopped
     this.playing = false
-    this.muteInst = false
-    this.muteVoc = false
 
+    this.onTime = null
     this.onEnded = null
     this.rafId = null
   }
@@ -38,29 +47,26 @@ export class StemPlayer {
     return Math.min(this.duration, this.offset + (this.ctx.currentTime - this.startedAt))
   }
 
-  async play(fromSeconds = null) {
+  /** Play all stems at once. keys: optional subset of stem keys. */
+  async play(fromSeconds = null, keys = null) {
     if (this.playing) return
     if (this.ctx.state === 'suspended') await this.ctx.resume()
 
     const when = fromSeconds != null ? fromSeconds : this.offset
     this.offset = Math.max(0, Math.min(this.duration, when))
-
-    const start = this.offset
+    const startOffset = this.offset
     this.startedAt = this.ctx.currentTime + 0.05
-    const startOffset = start
 
-    const mkSource = (buffer, gain) => {
+    const useKeys = keys ?? this.keys
+    this.nodes = useKeys.map((key) => {
       const src = this.ctx.createBufferSource()
-      src.buffer = buffer
-      src.connect(gain)
+      src.buffer = this.buffers[key]
+      src.connect(this.gains[key])
       src.start(this.startedAt, startOffset)
       return src
-    }
-    const s1 = mkSource(this.instBuffer, this.gainInst)
-    const s2 = mkSource(this.vocBuffer, this.gainVoc)
-    this.nodes = [s1, s2]
+    })
 
-    s1.onended = () => {
+    this.nodes[0].onended = () => {
       // Only treat as natural end if we weren't manually stopped.
       if (this.playing && this.currentTime >= this.duration - 0.05) {
         this.stop()
@@ -100,14 +106,14 @@ export class StemPlayer {
     }
   }
 
-  setStemMute(stem, muted) {
-    if (stem === 'instrumental') this.muteInst = muted
-    else this.muteVoc = muted
-    const target = muted ? 0.0001 : 1
-    const g = stem === 'instrumental' ? this.gainInst : this.gainVoc
+  /** Set per-stem volume (0..1). Works while playing via ramps. */
+  setGain(key, value) {
+    const g = this.gains[key]
+    if (!g) return
+    this.gains[key] = value
     const now = this.ctx.currentTime
     g.gain.cancelScheduledValues(now)
-    g.gain.setTargetAtTime(target, now, 0.03)
+    g.gain.setTargetAtTime(Math.max(0.0001, value), now, 0.03)
   }
 
   _teardownSources() {

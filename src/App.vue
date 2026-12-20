@@ -1,267 +1,477 @@
 <script setup>
-import { ref, onMounted, onBeforeUnmount } from 'vue'
-import UploadZone from './components/UploadZone.vue'
+import { ref, reactive, computed, onMounted, onBeforeUnmount } from 'vue'
 import Waveform from './components/Waveform.vue'
-import Transport from './components/Transport.vue'
-import { decodeAudio, splitStems, encodeWav, peakEnvelope } from './audio/engine.js'
+import { checkBackend, separateWithBackend, extractAudioFromVideo } from './audio/backend.js'
+import { splitStems, encodeWav, mixStems, peakEnvelope } from './audio/engine.js'
 import { StemPlayer } from './audio/player.js'
-import { checkBackend, separateWithBackend } from './audio/backend.js'
 
-const file = ref(null)
-const processing = ref(false)
-const error = ref('')
-const stems = ref(null) // { instrumental, vocals, sampleRate, length, peaks... }
-const player = ref(null)
-const mode = ref('fast') // 'ai' (demucs backend) | 'fast' (client-side phase cancellation)
-const backend = ref(null) // null = offline, else health payload
+// ---------- stem definitions (screenshot order & colors) ----------
+const STEM_DEFS = [
+  { key: 'vocals', label: 'Vocals', color: '#ff6b6b' },
+  { key: 'bass', label: 'Bass', color: '#9a82ff' },
+  { key: 'piano', label: 'Piano', color: '#4dd0e1' },
+  { key: 'other', label: 'Violin/Str/Other', color: '#3fd180' },
+  { key: 'guitar', label: 'Guitar', color: '#e8b64c' },
+  { key: 'drums', label: 'Drums', color: '#9aa0b4' },
+]
 
-const state = ref({
-  playing: false,
-  currentTime: 0,
-  duration: 0,
-  muteInst: false,
-  muteVoc: false,
-})
+// ---------- backend health ----------
+const backend = ref(null) // health json or null
+const backendOnline = computed(() => !!backend.value)
 
-const ACCEPTED = ['audio/mpeg', 'audio/wav', 'audio/ogg', 'audio/flac', 'audio/mp4', 'audio/x-m4a', 'audio/aac']
+async function refreshHealth() {
+  backend.value = await checkBackend()
+}
 
-async function handleFile(f) {
-  error.value = ''
-  if (!f) return
-  if (f.size > 300 * 1024 * 1024) {
-    error.value = 'File is too large (max 300 MB).'
-    return
+// ---------- file / output / format ----------
+const audioFile = ref(null) // { file, name }
+const audioName = computed(() => audioFile.value?.name ?? '')
+const audioInput = ref(null)
+
+const outputFolderText = ref('/Users/mymac/Music/StemSplitter')
+const outputHandle = ref(null) // FileSystemDirectoryHandle
+const folderSupported = typeof window !== 'undefined' && !!window.showDirectoryPicker
+
+function onAudioPicked(e) {
+  const f = e.target.files?.[0]
+  if (f) audioFile.value = { file: f, name: f.name }
+  e.target.value = ''
+}
+function onDropAudio(ev) {
+  const f = ev.dataTransfer?.files?.[0]
+  if (f) audioFile.value = { file: f, name: f.name }
+}
+
+async function pickOutputFolder() {
+  if (!folderSupported) return
+  try {
+    outputHandle.value = await window.showDirectoryPicker({ mode: 'readwrite' })
+    outputFolderText.value = outputHandle.value.name
+  } catch {
+    /* user cancelled */
   }
+}
+
+const format = ref('float32') // 'float32' | 'pcm16'
+const FORMAT_EXT = { float32: 'wav', pcm16: 'wav' }
+const FORMAT_NAME = { float32: 'WAV (32-bit float)', pcm16: 'WAV (16-bit)' }
+
+// ---------- video / youtube ----------
+const videoFile = ref(null)
+const videoInput = ref(null)
+const extracting = ref(false)
+
+function onVideoPicked(e) {
+  const f = e.target.files?.[0]
+  if (f) videoFile.value = { file: f, name: f.name }
+  e.target.value = ''
+}
+
+async function extractAudio() {
+  if (!videoFile.value || extracting.value) return
+  extracting.value = true
+  status.value = 'Extracting audio from video…'
+  clearError()
+  try {
+    const { channels, sampleRate } = await extractAudioFromVideo(videoFile.value.file)
+    const blob = encodeWav(sampleRate, channels.left, channels.right, 'pcm16')
+    const name = videoFile.value.name.replace(/\.[^.]+$/, '') + ' (extracted audio).wav'
+    audioFile.value = { file: new File([blob], name, { type: 'audio/wav' }), name }
+    status.value = 'Audio extracted — ready to separate'
+  } catch (err) {
+    error.value = err.message
+    status.value = ''
+  } finally {
+    extracting.value = false
+  }
+}
+
+// ---------- stem selection ----------
+const selected = reactive(Object.fromEntries(STEM_DEFS.map((s) => [s.key, true])))
+function toggleStem(key) {
+  selected[key] = !selected[key]
+}
+
+// ---------- results / stems ----------
+const stems = ref(null) // { [key]: { left, right, sampleRate } }
+const peaks = ref({}) // { [key]: Float32Array }
+const usedFallback = ref(false)
+const progress = ref(0) // 0..1 during separation
+const playing = ref(false)
+const currentTime = ref(0)
+const duration = ref(0)
+
+const selectedKeys = computed(() => STEM_DEFS.filter((s) => selected[s.key]).map((s) => s.key))
+const resultStems = computed(() => (stems.value ? STEM_DEFS.filter((s) => stems.value[s.key]) : []))
+
+// ---------- mixer ----------
+const gains = reactive(Object.fromEntries(STEM_DEFS.map((s) => [s.key, 1])))
+function onGainInput(key, value) {
+  const v = Number(value)
+  gains[key] = v
+  if (player) player.setGain(key, v)
+}
+
+// ---------- separation ----------
+const separating = ref(false)
+const status = ref('')
+const error = ref('')
+function clearError() {
+  error.value = ''
+}
+
+let player = null
+
+async function separate() {
+  if (!audioFile.value || separating.value) return
+  clearError()
+  separating.value = true
+  progress.value = 0.05
+  status.value = backendOnline.value
+    ? 'Separating stems with AI… this can take a few minutes on CPU.'
+    : 'AI backend offline — using instant separation…'
+
   destroyPlayer()
   stems.value = null
-  file.value = f
-  processing.value = true
+  peaks.value = {}
+  usedFallback.value = false
 
-  // Let the UI paint the spinner before the heavy split.
-  await new Promise((r) => setTimeout(r, 30))
   try {
-    if (mode.value === 'ai') {
-      const result = await separateWithBackend(f)
-      stems.value = {
-        instrumental: result.instrumental,
-        vocals: result.vocals,
-        sampleRate: result.sampleRate,
-        length: result.instrumental.left.length,
-        name: f.name.replace(/\.[^.]+$/, ''),
-        instPeaks: peakEnvelope(result.instrumental),
-        vocPeaks: peakEnvelope(result.vocals),
+    const buf = await audioFile.value.file.arrayBuffer()
+
+    if (backendOnline.value) {
+      const result = await separateWithBackend(audioFile.value.file)
+      progress.value = 0.9
+      const mapped = {}
+      for (const def of STEM_DEFS) {
+        const s = result.stems[def.key]
+        if (s) mapped[def.key] = { ...s, sampleRate: result.sampleRate }
       }
+      if (Object.keys(mapped).length === 0) {
+        throw new Error('Backend returned no usable stems.')
+      }
+      stems.value = mapped
     } else {
-      const buffer = await f.arrayBuffer()
-      const audio = await decodeAudio(buffer)
-      if (audio.numberOfChannels < 2) {
-        error.value = 'This file is mono — vocal removal needs stereo audio.'
-        processing.value = false
-        return
+      // Instant fallback: phase cancellation.
+      const { decodeAudio } = await import('./audio/engine.js')
+      const audioBuffer = await decodeAudio(buf)
+      const result = splitStems(audioBuffer)
+      progress.value = 0.9
+      const mapped = { vocals: { ...result.vocals, sampleRate: result.sampleRate } }
+      // Put instrumental energy into the instrument chips the user selected.
+      const instKeys = selectedKeys.value.filter((k) => k !== 'vocals')
+      if (instKeys.length > 0) {
+        const share = { ...result.instrumental, sampleRate: result.sampleRate }
+        for (const k of instKeys) mapped[k] = { left: share.left.slice(), right: share.right.slice(), sampleRate: share.sampleRate }
       }
-      const split = splitStems(audio)
-      stems.value = {
-        ...split,
-        name: f.name.replace(/\.[^.]+$/, ''),
-        instPeaks: peakEnvelope(split.instrumental),
-        vocPeaks: peakEnvelope(split.vocals),
-      }
+      stems.value = mapped
+      usedFallback.value = true
     }
-  } catch (e) {
-    console.error(e)
-    error.value = e?.message || 'Could not decode this audio file. Try MP3, WAV, OGG or FLAC.'
+
+    for (const [key, s] of Object.entries(stems.value)) {
+      peaks.value[key] = peakEnvelope(s)
+    }
+
+    buildPlayer()
+    progress.value = 1
+    status.value = usedFallback.value
+      ? 'Done (instant mode — start the AI backend for full 6-stem separation).'
+      : `Done — ${Object.keys(stems.value).length} stems ready.`
+  } catch (err) {
+    error.value = err.message
+    status.value = ''
   } finally {
-    processing.value = false
+    separating.value = false
+    setTimeout(() => {
+      if (!playing.value) status.value = status.value // keep final message
+    }, 0)
   }
 }
 
-function setMode(m) {
-  if (m === 'ai' && !backend.value) return
-  mode.value = m
-}
-
-async function refreshBackend() {
-  backend.value = await checkBackend()
-  if (!backend.value && mode.value === 'ai') mode.value = 'fast'
-}
-
-function onTime(t) {
-  state.value.currentTime = t
-}
-
-function onEnded() {
-  state.value.playing = false
-  state.value.currentTime = 0
-}
-
-function createPlayer() {
-  destroyPlayer()
-  const p = new StemPlayer(stems.value)
-  p.onTime = onTime
-  p.onEnded = onEnded
-  p.gainInst.gain.value = state.value.muteInst ? 0.0001 : 1
-  p.gainVoc.gain.value = state.value.muteVoc ? 0.0001 : 1
-  player.value = p
-  state.value.duration = p.duration
-  return p
+function buildPlayer() {
+  if (!stems.value) return
+  const map = {}
+  for (const [key, s] of Object.entries(stems.value)) {
+    map[key] = { ...s, sampleRate: s.sampleRate ?? 44100 }
+  }
+  player = new StemPlayer(map, gains)
+  duration.value = player.duration
+  currentTime.value = 0
+  player.onTime = (t) => {
+    currentTime.value = t
+  }
+  player.onEnded = () => {
+    playing.value = false
+  }
 }
 
 function destroyPlayer() {
-  if (player.value) {
-    player.value.destroy()
-    player.value = null
+  if (player) {
+    player.destroy()
+    player = null
   }
+  playing.value = false
+  currentTime.value = 0
+  duration.value = 0
 }
 
-async function togglePlay() {
-  if (!stems.value) return
-  if (!player.value) createPlayer()
-  const p = player.value
-  if (state.value.playing) {
-    p.pause()
-    state.value.playing = false
-  } else {
-    await p.play()
-    state.value.playing = true
+// ---------- playback ----------
+async function playStem(key) {
+  if (!player) return
+  if (playing.value) {
+    player.pause()
+    playing.value = false
+    return
   }
+  await player.play(null, key ? [key] : null)
+  playing.value = true
+}
+function playAll() {
+  playStem(null)
 }
 
-function seek(ratio) {
-  const seconds = ratio * (state.value.duration || 0)
-  if (!player.value) createPlayer()
-  player.value.seek(seconds)
-  state.value.currentTime = seconds
+function onSeek(ratio) {
+  if (!player) return
+  player.seek(ratio * duration.value)
 }
 
-function toggleStem(stem) {
-  const key = stem === 'inst' ? 'muteInst' : 'muteVoc'
-  state.value[key] = !state.value[key]
-  if (player.value) player.value.setStemMute(stem === 'inst' ? 'instrumental' : 'vocals', state.value[key])
+// ---------- saving ----------
+function stemFilename(label) {
+  const base = audioName.value.replace(/\.[^.]+$/, '') || 'track'
+  return `${base} - ${label}.${FORMAT_EXT[format.value]}`
 }
 
-function download(stem) {
-  const s = stems.value
-  if (!s) return
-  const channels = stem === 'inst' ? s.instrumental : s.vocals
-  const blob = encodeWav(s.sampleRate, channels.left, channels.right)
-  const suffix = stem === 'inst' ? 'instrumental' : 'vocals'
+function stemBlob(stemChannels) {
+  return encodeWav(stemChannels.sampleRate ?? 44100, stemChannels.left, stemChannels.right, format.value)
+}
+
+async function saveBlob(blob, filename) {
+  if (outputHandle.value) {
+    try {
+      const handle = await outputHandle.value.getFileHandle(filename, { create: true })
+      const writable = await handle.createWritable()
+      await writable.write(blob)
+      await writable.close()
+      status.value = `Saved ${filename}`
+      return
+    } catch {
+      /* fall through to download */
+    }
+  }
   const url = URL.createObjectURL(blob)
   const a = document.createElement('a')
   a.href = url
-  a.download = `${s.name} (${suffix}).wav`
+  a.download = filename
   a.click()
-  setTimeout(() => URL.revokeObjectURL(url), 5000)
+  setTimeout(() => URL.revokeObjectURL(url), 4000)
+  status.value = folderSupported
+    ? `Downloaded ${filename} (pick an output folder to save directly)`
+    : `Downloaded ${filename}`
 }
 
-function reset() {
+async function saveStem(def) {
+  const s = stems.value?.[def.key]
+  if (!s) return
+  await saveBlob(stemBlob(s), stemFilename(def.label))
+}
+
+async function exportMix() {
+  if (!stems.value) return
+  clearError()
+  const active = Object.entries(stems.value).filter(([key]) => gains[key] > 0.01)
+  if (active.length === 0) {
+    error.value = 'No stems are audible — raise some mixer faders first.'
+    return
+  }
+  status.value = 'Exporting mix…'
+  const mixed = mixStems(active.map(([key, s]) => ({ ...s, sampleRate: s.sampleRate ?? 44100 })))
+  if (!mixed) return
+  await saveBlob(stemBlob(mixed), `${audioName.value.replace(/\.[^.]+$/, '') || 'track'} - Mix.${FORMAT_EXT[format.value]}`)
+}
+
+function openFolder() {
+  if (folderSupported) {
+    pickOutputFolder()
+  } else {
+    status.value = 'Folder picking is not supported in this browser — files download instead.'
+  }
+}
+
+// ---------- lifecycle ----------
+onMounted(() => {
+  refreshHealth()
+})
+onBeforeUnmount(() => {
   destroyPlayer()
-  stems.value = null
-  file.value = null
-  error.value = ''
-  state.value = { playing: false, currentTime: 0, duration: 0, muteInst: false, muteVoc: false }
-}
-
-function fmt(t) {
-  const m = Math.floor(t / 60)
-  const s = Math.floor(t % 60)
-  return `${m}:${s.toString().padStart(2, '0')}`
-}
-
-onMounted(refreshBackend)
-onBeforeUnmount(destroyPlayer)
+})
 </script>
 
 <template>
   <div class="app">
     <header class="header">
-      <div class="logo">🎚️</div>
       <div>
-        <h1>Stem Splitter</h1>
-        <p class="tagline">Remove vocals. Keep the music.</p>
+        <h1>Thura's Stem Splitter</h1>
+        <p class="tagline">AI stem removal</p>
       </div>
+      <div class="grow" />
+      <span class="status-pill">
+        <span class="dot" :class="backendOnline ? 'on' : 'off'" />
+        {{ backendOnline ? '6-source Demucs · runs offline' : 'AI backend offline' }}
+      </span>
     </header>
 
-    <div v-if="!stems" class="mode-toggle">
-      <button
-        class="mode-btn"
-        :class="{ active: mode === 'ai' }"
-        :disabled="!backend"
-        :title="backend ? 'demucs AI separation on your local server' : 'AI server offline — start it (see README)'"
-        @click="setMode('ai')"
-      >
-        🧠 AI (demucs)
-        <span v-if="backend" class="mode-dot dot-on" />
-        <span v-else class="mode-dot dot-off" />
-      </button>
-      <button class="mode-btn" :class="{ active: mode === 'fast' }" @click="setMode('fast')">
-        ⚡ Instant
-      </button>
-      <button class="mode-refresh" title="Re-check AI server" @click="refreshBackend">↻</button>
+    <!-- AUDIO FILE -->
+    <div class="section" @dragover.prevent @drop.prevent="onDropAudio">
+      <div class="section-label">Audio file</div>
+      <div class="field-row">
+        <input ref="audioInput" type="file" accept="audio/*" hidden @change="onAudioPicked" />
+        <input
+          class="field-input"
+          type="text"
+          readonly
+          :value="audioName || 'Choose or drop an audio file…'"
+          @click="audioInput.click()"
+        />
+        <button class="btn" @click="audioInput.click()">Browse…</button>
+      </div>
     </div>
 
-    <UploadZone v-if="!stems" :mode="mode" :backend-online="!!backend" @file="handleFile" />
-
-    <div v-if="error" class="error-banner">⚠️ {{ error }}</div>
-
-    <div v-if="processing" class="processing">
-      <div class="spinner" />
-      <p v-if="mode === 'ai'">Separating with demucs… this can take a few minutes on CPU for a full song.</p>
-      <p v-else>Separating stems…</p>
-    </div>
-
-    <section v-if="stems && !processing" class="workspace">
-      <div class="track-info">
-        <span class="track-name">{{ stems.name }}</span>
-        <button class="btn btn-ghost" @click="reset">↺ New file</button>
+    <!-- OUTPUT FOLDER / FORMAT -->
+    <div class="section">
+      <div class="field-row">
+        <span class="field-label">Output folder</span>
+        <input class="field-input" type="text" v-model="outputFolderText" />
+        <button class="btn" @click="pickOutputFolder">Browse…</button>
       </div>
-
-      <Transport
-        :playing="state.playing"
-        :current-time="state.currentTime"
-        :duration="state.duration"
-        :time-label="fmt(state.currentTime)"
-        @toggle-play="togglePlay"
-        @seek="seek"
-      />
-
-      <div class="stem-card" :class="{ muted: state.muteVoc }">
-        <div class="stem-header">
-          <div class="stem-title">
-            <span class="dot dot-voc" />
-            <strong>Vocals</strong>
-            <span class="badge">isolated</span>
-          </div>
-          <div class="stem-actions">
-            <button class="btn btn-small" @click="toggleStem('voc')">
-              {{ state.muteVoc ? '🔇 Unmute' : '🔊 Mute' }}
-            </button>
-            <button class="btn btn-small btn-primary" @click="download('voc')">⬇ WAV</button>
-          </div>
-        </div>
-        <Waveform :peaks="stems.vocPeaks" :progress="state.duration ? state.currentTime / state.duration : 0" @seek="seek" color="var(--voc-color)" />
+      <div class="field-row">
+        <span class="field-label">Format</span>
+        <select class="field-input" v-model="format">
+          <option value="float32">WAV (32-bit float)</option>
+          <option value="pcm16">WAV (16-bit)</option>
+        </select>
       </div>
-
-      <div class="stem-card" :class="{ muted: state.muteInst }">
-        <div class="stem-header">
-          <div class="stem-title">
-            <span class="dot dot-inst" />
-            <strong>Instrumental</strong>
-            <span class="badge badge-alt">vocals removed</span>
-          </div>
-          <div class="stem-actions">
-            <button class="btn btn-small" @click="toggleStem('inst')">
-              {{ state.muteInst ? '🔇 Unmute' : '🔊 Mute' }}
-            </button>
-            <button class="btn btn-small btn-primary" @click="download('inst')">⬇ WAV</button>
-          </div>
-        </div>
-        <Waveform :peaks="stems.instPeaks" :progress="state.duration ? state.currentTime / state.duration : 0" @seek="seek" color="var(--inst-color)" />
-      </div>
-
-      <p class="tip">
-        💡 Tip: mute a stem while playing to audition it. Quality depends on the mix — vocals panned
-        dead-center separate best.
+      <p v-if="!folderSupported" class="tip">
+        This browser can't pick folders — stems will download to your Downloads folder instead.
       </p>
-    </section>
+    </div>
+
+    <!-- VIDEO / YOUTUBE -->
+    <div class="section">
+      <div class="section-label">
+        Video / YouTube
+        <span class="hint">get the song's audio to separate</span>
+      </div>
+      <div class="field-row">
+        <input ref="videoInput" type="file" accept="video/*,.mp4,.mkv,.mov,.webm,.avi,.flv" hidden @change="onVideoPicked" />
+        <button class="btn" @click="videoInput.click()">🎬 Video file…</button>
+        <span v-if="videoFile" class="hint" style="font-size: 13px; color: var(--text-dim)">{{ videoFile.name }}</span>
+        <div class="grow" />
+        <button class="btn btn-primary" :disabled="!videoFile || extracting || !backendOnline" @click="extractAudio">
+          {{ extracting ? 'Extracting…' : '⬇ Extract Audio' }}
+        </button>
+      </div>
+      <p class="tip" style="text-align: left; margin-top: 8px">
+        YouTube links can't be fetched directly (the app runs offline). Download the video first, then pick it here.
+      </p>
+    </div>
+
+    <!-- STEMS TO EXTRACT -->
+    <div class="section">
+      <div class="section-label">Stems to extract</div>
+      <div class="stem-grid">
+        <button
+          v-for="def in STEM_DEFS"
+          :key="def.key"
+          class="stem-chip"
+          :class="{ active: selected[def.key] }"
+          :style="selected[def.key] ? { borderColor: def.color } : {}"
+          @click="toggleStem(def.key)"
+        >
+          <span class="dot" :style="{ background: selected[def.key] ? def.color : '#444' }" />
+          {{ def.label }}
+        </button>
+      </div>
+    </div>
+
+    <!-- SEPARATE -->
+    <div class="field-row" style="justify-content: space-between">
+      <button class="btn btn-primary" :disabled="!audioFile || separating" @click="separate">
+        {{ separating ? 'Separating…' : '✂ Separate Stems' }}
+      </button>
+      <button class="btn" @click="openFolder">Open folder</button>
+    </div>
+
+    <div v-if="error" class="error-banner" style="margin-top: 14px">{{ error }}</div>
+
+    <div v-if="separating || progress > 0" class="progress-wrap">
+      <div class="status-pill" style="margin-bottom: 8px">
+        <span v-if="separating" class="dot on" />
+        {{ status }}
+      </div>
+      <div class="progress-bar"><div :style="{ width: `${progress * 100}%` }" /></div>
+    </div>
+
+    <!-- MIXER -->
+    <div class="section" v-if="stems">
+      <div class="section-label">
+        Stem mixer
+        <div class="grow" />
+        <button class="btn btn-primary btn-small" @click="exportMix">🎚 Export Mix</button>
+      </div>
+      <div v-for="def in STEM_DEFS.filter((d) => stems[d.key])" :key="def.key" class="fader-row">
+        <span class="fader-name" :style="{ color: def.color }">
+          <span class="dot" :style="{ background: def.color }" />
+          {{ def.label }}
+        </span>
+        <input
+          type="range"
+          min="0"
+          max="1"
+          step="0.01"
+          :value="gains[def.key]"
+          @input="onGainInput(def.key, $event.target.value)"
+        />
+        <span class="fader-val">{{ Math.round(gains[def.key] * 100) }}%</span>
+      </div>
+    </div>
+
+    <!-- RESULTS -->
+    <div class="section" v-if="stems">
+      <div class="section-label">
+        Results
+        <span class="hint">or tap ▶ on any stems to hear them together</span>
+        <div class="grow" />
+        <button class="btn btn-primary btn-small" @click="playAll">
+          {{ playing ? '⏸ Pause' : '▶ Play All' }}
+        </button>
+      </div>
+      <p v-if="usedFallback" class="tip" style="text-align: left; margin-bottom: 12px">
+        Instant mode: instrument energy was mapped into the selected instrument stems. Start the AI backend
+        (<code>server/app.py</code>) for true 6-stem separation.
+      </p>
+      <div v-for="def in resultStems" :key="def.key" class="result-row">
+        <span class="result-name" :style="{ color: def.color }">
+          <span class="dot" :style="{ background: def.color }" />
+          {{ def.label }}
+        </span>
+        <div class="result-wave">
+          <Waveform
+            :peaks="peaks[def.key]"
+            :progress="duration ? currentTime / duration : 0"
+            :color="def.color"
+            bg="rgba(255,255,255,0.12)"
+            @seek="onSeek"
+          />
+        </div>
+        <div class="result-actions">
+          <button class="btn btn-small" @click="saveStem(def)">Save</button>
+          <button class="btn btn-small" :style="{ color: def.color }" @click="playStem(def.key)">▶</button>
+        </div>
+      </div>
+    </div>
+
+    <div v-else-if="!audioFile" class="processing">
+      Pick an audio file (or extract audio from a video), choose your stems, and hit <b>Separate Stems</b>.
+    </div>
   </div>
 </template>

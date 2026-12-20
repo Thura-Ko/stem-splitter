@@ -5,6 +5,7 @@ const props = defineProps({
   peaks: { type: Float32Array, required: true },
   progress: { type: Number, default: 0 },
   color: { type: String, default: 'var(--accent)' },
+  bg: { type: String, default: 'rgba(255,255,255,0.14)' },
 })
 const emit = defineEmits(['seek'])
 
@@ -36,7 +37,7 @@ function draw() {
     const barH = amp * (h - 8)
     const y = (h - barH) / 2
     const played = x < progressX
-    ctx.fillStyle = played ? props.color : 'rgba(255,255,255,0.14)'
+    ctx.fillStyle = played ? props.color : props.bg
     ctx.fillRect(x, y, Math.max(1, barW - 1), barH)
   }
 }
